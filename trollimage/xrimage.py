@@ -838,15 +838,26 @@ class XRImage:
         return data
 
     def _rgb2l(self, mode):
-        """Compute luma with the same weights as Image._rgb2l."""
+        """Compute luma with the same weights as Image._rgb2l.
+
+        A pixel missing in any color band is missing in the luma band.
+        """
         self._check_modes(("RGB", "RGBA"))
         red, green, blue = (self.data.sel(bands=band, drop=True) for band in "RGB")
         luma = 0.299 * red + 0.587 * green + 0.114 * blue
+        fill_value = self._get_input_fill_value(self.data)
+        if fill_value is None:
+            valid = luma.notnull()
+        else:
+            # unlike NaN, an integer fill value doesn't propagate through the sum
+            valid = (red != fill_value) & (green != fill_value) & (blue != fill_value)
+            luma = luma.where(valid, fill_value)
         if np.issubdtype(self.data.dtype, np.integer):
             luma = luma.round().astype(self.data.dtype)
         channels = [luma]
         if mode == "LA":
-            channels.append(self.data.sel(bands="A", drop=True))
+            alpha = self.data.sel(bands="A", drop=True)
+            channels.append(alpha.where(valid, 0).astype(alpha.dtype))
         data = xr.concat(channels, dim="bands").assign_coords(bands=list(mode))
         data.attrs = self.data.attrs.copy()
         return data
@@ -854,8 +865,11 @@ class XRImage:
     def convert(self, mode):
         """Convert image to *mode*.
 
-        RGB to grayscale conversion uses 0.299 R + 0.587 G + 0.114 B.
-        Converting RGBA to LA retains the original alpha channel.
+        RGB to grayscale conversion uses 0.299 R + 0.587 G + 0.114 B. A pixel
+        that is missing in any color band is missing in the grayscale image:
+        NaN for float data, the ``_FillValue`` attribute for integer data.
+        Converting RGB or RGBA to LA makes these pixels fully transparent. All
+        other pixels are opaque for RGB and retain the original alpha for RGBA.
         """
         if mode == self.mode:
             return self.__class__(self.data)
@@ -876,6 +890,10 @@ class XRImage:
             coords["bands"] = list(mode)
             data = xr.DataArray(no_alpha, coords=coords, attrs=self.data.attrs, dims=self.data.dims)
             new_img = XRImage(data)
+        elif self.mode == "RGB" and mode == "LA":
+            # An RGB alpha is opaque if any band is valid, but the luma needs all of them.
+            # Create the alpha from the luma so that every missing pixel is transparent.
+            new_img = self.convert("L").convert(mode)
         elif mode.endswith("A") and not self.mode.endswith("A"):
             img = self.convert(self.mode + "A")
             new_img = img.convert(mode)
